@@ -19,6 +19,7 @@ PROXY_API_URL = (
 ADDRESS = "м. Львів, вул. Роксолани, Б/Н"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
+ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
 STATE_FILE = "state.json"
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
@@ -39,7 +40,7 @@ def load_state():
     if os.path.exists(STATE_FILE):
         with open(STATE_FILE, "r", encoding="utf-8") as f:
             return json.load(f)
-    return None
+    return {}
 
 def save_state(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
@@ -51,15 +52,52 @@ def format_time(iso_str):
     dt = datetime.fromisoformat(iso_str.replace("Z", "+00:00"))
     return dt.astimezone(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
 
-def send_telegram(text):
+def send_telegram(chat_id, text, silent=False):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
-        "chat_id": TELEGRAM_CHAT_ID,
+        "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
+        "disable_notification": silent,
     }
     resp = requests.post(url, json=payload, timeout=15)
     resp.raise_for_status()
+    return resp.json()["result"]["message_id"]
+
+def update_status_message(state, status_text):
+    now_str = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
+    text = (
+        f"🤖 <b>Статус моніторингу</b>\n"
+        f"🕒 Остання перевірка: <code>{now_str}</code>\n"
+        f"📊 Стан: {status_text}"
+    )
+
+    msg_id = state.get("status_message_id")
+    if msg_id:
+        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText"
+        payload = {
+            "chat_id": TELEGRAM_CHAT_ID,
+            "message_id": msg_id,
+            "text": text,
+            "parse_mode": "HTML",
+        }
+        resp = requests.post(url, json=payload, timeout=15)
+        if resp.ok:
+            return False
+
+    # Якщо повідомлення ще немає — надсилаємо тихо і закріплюємо
+    new_msg_id = send_telegram(TELEGRAM_CHAT_ID, text, silent=True)
+    requests.post(
+        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/pinChatMessage",
+        json={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "message_id": new_msg_id,
+            "disable_notification": True,
+        },
+        timeout=15,
+    )
+    state["status_message_id"] = new_msg_id
+    return True
 
 def get_ua_proxies():
     try:
@@ -90,14 +128,21 @@ def fetch_data(max_proxies=15):
     return None
 
 def check_outages():
+    state = load_state()
+    state_changed = False
+
     data = fetch_data()
     if data is None:
-        print("Не вдалося отримати дані через жоден із проксі. Пропускаємо цей цикл.")
+        print("Не вдалося отримати дані через жоден із проксі.")
+        if update_status_message(state, "🟡 Проксі не відповіли (пропуск циклу)"):
+            save_state(state)
         return
 
     queues = data.get("queues", [])
     if not queues:
         print("Черги не знайдено.")
+        if update_status_message(state, "⚠️ API не повернуло черги"):
+            save_state(state)
         return
 
     queue = queues[0]
@@ -109,16 +154,20 @@ def check_outages():
     full_schedule = queue.get("schedule") or {}
     today_hours = full_schedule.get(today_en, [])
 
-    current_state = {
+    current_schedule = {
         "date": today_str,
         "number": queue.get("number"),
         "hours": today_hours,
     }
 
-    old_state = load_state()
+    old_schedule = {
+        "date": state.get("date"),
+        "number": state.get("number"),
+        "hours": state.get("hours"),
+    }
 
-    if old_state != current_state:
-        is_updated = bool(old_state and old_state.get("date") == today_str)
+    if old_schedule != current_schedule:
+        is_updated = bool(state.get("date") == today_str)
         timestamp = format_time(queue.get("updated_at") or queue.get("created_at"))
 
         if is_updated:
@@ -132,7 +181,7 @@ def check_outages():
             header,
             time_line,
             "",
-            f"🔢 <b>Черга:</b> {current_state['number']}",
+            f"🔢 <b>Черга:</b> {current_schedule['number']}",
             f"📍 <b>Адреса:</b> {ADDRESS}",
             "",
             f"📅 <b>Графік на {today_str} ({today_ua}):</b>",
@@ -144,11 +193,20 @@ def check_outages():
         else:
             lines.append("🟢 Відключення не заплановані")
 
-        send_telegram("\n".join(lines))
-        save_state(current_state)
+        send_telegram(TELEGRAM_CHAT_ID, "\n".join(lines))
+        state.update(current_schedule)
+        state_changed = True
+        status_text = "⚡️ Знайдено зміни, надіслано в канал"
         print("Знайдено зміни на сьогодні, сповіщення надіслано.")
     else:
+        status_text = "🟢 Змін немає"
         print("Змін на сьогодні немає.")
+
+    if update_status_message(state, status_text):
+        state_changed = True
+
+    if state_changed:
+        save_state(state)
 
 if __name__ == "__main__":
     check_outages()
