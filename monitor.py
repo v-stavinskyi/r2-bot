@@ -14,7 +14,7 @@ API_URL = (
 )
 PROXY_API_URL = (
     "https://api.proxyscrape.com/v4/free-proxy-list/get"
-    "?request=display_proxies&proxy_format=protocolipport&format=text&country=ua&protocol=http"
+    "?request=display_proxies&proxy_format=protocolipport&format=text&country=ua&protocol=all"
 )
 ADDRESS = "м. Львів, вул. Роксолани, Б/Н"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
