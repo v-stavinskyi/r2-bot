@@ -19,7 +19,6 @@ PROXY_API_URL = (
 ADDRESS = "м. Львів, вул. Роксолани, Б/Н"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-ADMIN_CHAT_ID = os.environ.get("ADMIN_CHAT_ID")
 STATE_FILE = "state.json"
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
@@ -64,13 +63,9 @@ def send_telegram(chat_id, text, silent=False):
     resp.raise_for_status()
     return resp.json()["result"]["message_id"]
 
-def update_status_message(state, status_text):
-    now_str = datetime.now(KYIV_TZ).strftime("%d.%m.%Y %H:%M")
-    text = (
-        f"🤖 <b>Статус моніторингу</b>\n"
-        f"🕒 Остання перевірка: <code>{now_str}</code>\n"
-        f"📊 Стан: {status_text}"
-    )
+def update_status_message(state, status_emoji, status_short):
+    now_str = datetime.now(KYIV_TZ).strftime("%d.%m %H:%M")
+    text = f"{status_emoji} <b>{now_str}</b> • {status_short}"
 
     msg_id = state.get("status_message_id")
     if msg_id:
@@ -85,7 +80,6 @@ def update_status_message(state, status_text):
         if resp.ok:
             return False
 
-    # Якщо повідомлення ще немає — надсилаємо тихо і закріплюємо
     new_msg_id = send_telegram(TELEGRAM_CHAT_ID, text, silent=True)
     requests.post(
         f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/pinChatMessage",
@@ -134,14 +128,14 @@ def check_outages():
     data = fetch_data()
     if data is None:
         print("Не вдалося отримати дані через жоден із проксі.")
-        if update_status_message(state, "🟡 Проксі не відповіли (пропуск циклу)"):
+        if update_status_message(state, "🟡", "Проксі"):
             save_state(state)
         return
 
     queues = data.get("queues", [])
     if not queues:
         print("Черги не знайдено.")
-        if update_status_message(state, "⚠️ API не повернуло черги"):
+        if update_status_message(state, "⚠️", "Немає даних"):
             save_state(state)
         return
 
@@ -196,13 +190,13 @@ def check_outages():
         send_telegram(TELEGRAM_CHAT_ID, "\n".join(lines))
         state.update(current_schedule)
         state_changed = True
-        status_text = "⚡️ Знайдено зміни, надіслано в канал"
+        status_emoji, status_short = "⚡️", "Оновлено"
         print("Знайдено зміни на сьогодні, сповіщення надіслано.")
     else:
-        status_text = "🟢 Змін немає"
+        status_emoji, status_short = "🟢", "Без змін"
         print("Змін на сьогодні немає.")
 
-    if update_status_message(state, status_text):
+    if update_status_message(state, status_emoji, status_short):
         state_changed = True
 
     if state_changed:
