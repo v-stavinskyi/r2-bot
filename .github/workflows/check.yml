@@ -1,8 +1,6 @@
 name: Check Outages
 
 on:
-  schedule:
-    - cron: '*/5 * * * *' # Кожні 5 хвилин
   workflow_dispatch:       # Кнопка для ручного запуску
 
 jobs:
