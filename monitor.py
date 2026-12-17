@@ -1,6 +1,6 @@
 import json
 import os
-import time
+import random
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import requests
@@ -11,6 +11,10 @@ API_URL = (
     "&city=%D0%BC.+%D0%9B%D1%8C%D0%B2%D1%96%D0%B2"
     "&street=%D0%A0%D0%BE%D0%BA%D1%81%D0%BE%D0%BB%D0%B0%D0%BD%D0%B8"
     "&house=%D0%91%2F%D0%9D"
+)
+PROXY_API_URL = (
+    "https://api.proxyscrape.com/v4/free-proxy-list/get"
+    "?request=display_proxies&proxy_format=protocolipport&format=text&country=ua&protocol=http"
 )
 ADDRESS = "м. Львів, вул. Роксолани, Б/Н"
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
@@ -57,23 +61,38 @@ def send_telegram(text):
     resp = requests.post(url, json=payload, timeout=15)
     resp.raise_for_status()
 
-def fetch_data(retries=3, delay=5):
+def get_ua_proxies():
+    try:
+        resp = requests.get(PROXY_API_URL, timeout=10)
+        resp.raise_for_status()
+        proxies = [line.strip() for line in resp.text.splitlines() if line.strip()]
+        random.shuffle(proxies)
+        return proxies
+    except requests.RequestException as e:
+        print(f"Не вдалося отримати список проксі: {e}")
+        return []
+
+def fetch_data(max_proxies=15):
     headers = {"User-Agent": "Mozilla/5.0"}
-    for attempt in range(1, retries + 1):
+    proxies_list = get_ua_proxies()
+    print(f"Знайдено {len(proxies_list)} UA-проксі. Пробуємо підключитися...")
+
+    for proxy in proxies_list[:max_proxies]:
+        proxies = {"http": proxy, "https": proxy}
         try:
-            resp = requests.get(API_URL, headers=headers, timeout=15)
+            resp = requests.get(API_URL, headers=headers, proxies=proxies, timeout=8)
             resp.raise_for_status()
+            print(f"Успішно через проксі: {proxy}")
             return resp.json()
-        except requests.RequestException as e:
-            print(f"Спроба {attempt}/{retries} не вдалася: {e}")
-            if attempt < retries:
-                time.sleep(delay)
+        except requests.RequestException:
+            continue
+
     return None
 
 def check_outages():
     data = fetch_data()
     if data is None:
-        print("Сервер energy.uz.gov.ua тимчасово недоступний. Пропускаємо цей цикл.")
+        print("Не вдалося отримати дані через жоден із проксі. Пропускаємо цей цикл.")
         return
 
     queues = data.get("queues", [])
