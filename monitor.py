@@ -1,6 +1,7 @@
 import json
 import os
 import random
+import time as time_module
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 import requests
@@ -47,15 +48,28 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
+def telegram_post(endpoint, payload, retries=3):
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/{endpoint}"
+    for attempt in range(1, retries + 1):
+        try:
+            return requests.post(url, json=payload, timeout=15)
+        except requests.RequestException as e:
+            print(f"Помилка з'єднання з Telegram ({endpoint}, спроба {attempt}/{retries}): {e}")
+            if attempt < retries:
+                time_module.sleep(2)
+    return None
+
+
 def send_telegram(chat_id, text, silent=False):
-    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     payload = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
         "disable_notification": silent,
     }
-    resp = requests.post(url, json=payload, timeout=15)
+    resp = telegram_post("sendMessage", payload)
+    if resp is None:
+        raise RuntimeError("Не вдалося підключитися до Telegram API після 3 спроб")
     resp.raise_for_status()
     return resp.json()["result"]["message_id"]
 
@@ -66,29 +80,38 @@ def update_status_message(state, status_emoji, status_short):
 
     msg_id = state.get("status_message_id")
     if msg_id:
-        url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText"
         payload = {
             "chat_id": TELEGRAM_CHAT_ID,
             "message_id": msg_id,
             "text": text,
             "parse_mode": "HTML",
         }
-        resp = requests.post(url, json=payload, timeout=15)
-        if resp.ok:
+        resp = telegram_post("editMessageText", payload)
+        if resp is None:
+            # Тимчасовий збій мережі — не падаємо і не створюємо дубль закріпу
+            return False
+        if resp.ok or "message is not modified" in resp.text:
+            return False
+        if resp.status_code != 400:
+            print(f"Не вдалося оновити статус ({resp.status_code}): {resp.text}")
             return False
 
-    new_msg_id = send_telegram(TELEGRAM_CHAT_ID, text, silent=True)
-    requests.post(
-        f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/pinChatMessage",
-        json={
-            "chat_id": TELEGRAM_CHAT_ID,
-            "message_id": new_msg_id,
-            "disable_notification": True,
-        },
-        timeout=15,
-    )
-    state["status_message_id"] = new_msg_id
-    return True
+    # Створюємо і закріплюємо нове повідомлення лише якщо його ще немає або воно було видалене (400)
+    try:
+        new_msg_id = send_telegram(TELEGRAM_CHAT_ID, text, silent=True)
+        telegram_post(
+            "pinChatMessage",
+            {
+                "chat_id": TELEGRAM_CHAT_ID,
+                "message_id": new_msg_id,
+                "disable_notification": True,
+            },
+        )
+        state["status_message_id"] = new_msg_id
+        return True
+    except Exception as e:
+        print(f"Не вдалося створити статусне повідомлення: {e}")
+        return False
 
 
 def get_ua_proxies():
@@ -146,18 +169,16 @@ def parse_slot_times(date_obj, slot_str):
 
 def check_15min_alerts(state, now_kyiv):
     """
-    Перевіряє збережені графіки і надсилає попередження за 15 хв до події.
-    Працює навіть якщо в цьому циклі не відповіли проксі!
+    Перевіряє збережені графіки і надсилає попередження за ~15 хв до події.
+    Працює навіть якщо в цьому циклі не відповіли проксі.
     """
     schedules = state.get("schedules", {})
-    # Міграція зі старого формату state.json, якщо він ще залишився
     if not schedules and state.get("date") and state.get("hours") is not None:
         schedules = {state["date"]: state["hours"]}
 
     sent_alerts = state.get("sent_alerts", [])
     changed = False
 
-    # Вікно 5..18 хв до події гарантує спрацювання при запуску раз на 5 хв без запізнілих дублів
     for d_offset in (-1, 0, 1):
         check_date = now_kyiv.date() + timedelta(days=d_offset)
         date_str = check_date.strftime("%d.%m.%Y")
@@ -177,10 +198,13 @@ def check_15min_alerts(state, now_kyiv):
                     f"⚠️ <b>Через ~15 хв планове вимкнення світла</b> (о <code>{t_str}</code>)\n"
                     f"🔴 Слот: <code>{slot}</code>"
                 )
-                send_telegram(TELEGRAM_CHAT_ID, msg)
-                sent_alerts.append(off_key)
-                changed = True
-                print(f"Надіслано попередження про вимкнення: {off_key}")
+                try:
+                    send_telegram(TELEGRAM_CHAT_ID, msg)
+                    sent_alerts.append(off_key)
+                    changed = True
+                    print(f"Надіслано попередження про вимкнення: {off_key}")
+                except Exception as e:
+                    print(f"Не вдалося надіслати попередження про вимкнення: {e}")
 
             # За ~15 хв до увімкнення
             mins_to_on = (end_dt - now_kyiv).total_seconds() / 60
@@ -188,13 +212,15 @@ def check_15min_alerts(state, now_kyiv):
             if 5 <= mins_to_on <= 18 and on_key not in sent_alerts:
                 t_str = end_dt.strftime("%H:%M")
                 msg = f"💡 <b>Через ~15 хв планове увімкнення світла</b> (о <code>{t_str}</code>)"
-                send_telegram(TELEGRAM_CHAT_ID, msg)
-                sent_alerts.append(on_key)
-                changed = True
-                print(f"Надіслано попередження про увімкнення: {on_key}")
+                try:
+                    send_telegram(TELEGRAM_CHAT_ID, msg)
+                    sent_alerts.append(on_key)
+                    changed = True
+                    print(f"Надіслано попередження про увімкнення: {on_key}")
+                except Exception as e:
+                    print(f"Не вдалося надіслати попередження про увімкнення: {e}")
 
     if changed:
-        # Залишаємо лише останні 40 ключів, щоб state.json не розростався
         state["sent_alerts"] = sent_alerts[-40:]
 
     return changed
@@ -208,7 +234,6 @@ def check_outages():
     data = fetch_data()
     if data is None:
         print("Не вдалося отримати дані через жоден із проксі.")
-        # Навіть без свіжих даних перевіряємо 15-хвилинні сповіщення за збереженим графіком
         if check_15min_alerts(state, now_kyiv):
             state_changed = True
         if update_status_message(state, "🟡", "Помилка підключення"):
@@ -244,7 +269,6 @@ def check_outages():
     today_hours = full_schedule.get(today_en, [])
 
     schedules = state.get("schedules", {})
-    # Плавна міграція зі старого формату state.json без повторного спаму
     if not schedules and state.get("date") and state.get("hours") is not None:
         schedules[state["date"]] = state["hours"]
 
@@ -269,16 +293,20 @@ def check_outages():
         else:
             lines.append("🟢 Відключення не заплановані")
 
-        send_telegram(TELEGRAM_CHAT_ID, "\n".join(lines))
-        schedules[target_date_str] = target_hours
-        state_changed = True
-        status_emoji, status_short = "⚡️", "Графік щойно оновлено"
-        print(f"Надіслано графік на {target_date_str}.")
+        try:
+            send_telegram(TELEGRAM_CHAT_ID, "\n".join(lines))
+            schedules[target_date_str] = target_hours
+            state_changed = True
+            status_emoji, status_short = "⚡️", "Графік щойно оновлено"
+            print(f"Надіслано графік на {target_date_str}.")
+        except Exception as e:
+            print(f"Не вдалося надіслати графік у Telegram (повторимо в наступному циклі): {e}")
+            status_emoji, status_short = "🟡", "Помилка підключення"
     else:
         status_emoji, status_short = "ℹ️", "Без змін в графіку"
         print("Змін немає.")
 
-    # Підтримуємо актуальним і сьогоднішній день для точних 15-хв попереджень о 23:00–00:00
+    # Підтримуємо актуальним і сьогоднішній день для 15-хв попереджень о 23:00–00:00
     if today_date_str in schedules and schedules[today_date_str] != today_hours:
         schedules[today_date_str] = today_hours
         state_changed = True
@@ -293,7 +321,7 @@ def check_outages():
         state["schedules"] = cleaned_schedules
         state_changed = True
 
-    # Перевіряємо нагадування за 15 хв до вимкнення / увімкнення
+    # Перевіряємо нагадування за ~15 хв до вимкнення / увімкнення
     if check_15min_alerts(state, now_kyiv):
         state_changed = True
 
