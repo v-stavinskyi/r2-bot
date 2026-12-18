@@ -4,5 +4,10 @@
   "hours": [
     "14:00-17:30"
   ],
-  "status_message_id": 15
+  "status_message_id": 15,
+  "schedules": {
+    "18.12.2026": [
+      "14:00-17:30"
+    ]
+  }
 }
