@@ -32,10 +32,5 @@
     "off_2026-12-26_11:00"
   ],
   "last_good_proxy": "socks5://82.144.219.59:1080",
-  "active_alerts": {
-    "off_2026-12-26_11:00": {
-      "message_id": 44,
-      "last_step": 5
-    }
-  }
+  "active_alerts": {}
 }
