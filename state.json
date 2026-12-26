@@ -33,10 +33,5 @@
     "on_2026-12-26_14:30"
   ],
   "last_good_proxy": "socks4://178.210.129.230:1080",
-  "active_alerts": {
-    "on_2026-12-26_14:30": {
-      "message_id": 45,
-      "last_step": 5
-    }
-  }
+  "active_alerts": {}
 }
