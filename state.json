@@ -31,11 +31,11 @@
     "on_2026-12-25_17:30",
     "off_2026-12-26_11:00"
   ],
-  "last_good_proxy": "socks4://194.44.89.11:1080",
+  "last_good_proxy": "socks4://95.182.78.3:5678",
   "active_alerts": {
     "off_2026-12-26_11:00": {
       "message_id": 44,
-      "last_step": 15
+      "last_step": 10
     }
   }
 }
