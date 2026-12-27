@@ -34,6 +34,6 @@
     "on_2026-12-26_14:30",
     "off_2026-12-27_08:00"
   ],
-  "last_good_proxy": "socks4://194.44.89.11:1080",
+  "last_good_proxy": "socks5://176.32.1.8:1080",
   "active_alerts": {}
 }
