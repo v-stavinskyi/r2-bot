@@ -39,7 +39,7 @@
   "active_alerts": {
     "on_2026-12-27_11:30": {
       "message_id": 48,
-      "last_step": 10
+      "last_step": 5
     }
   }
 }
