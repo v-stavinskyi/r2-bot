@@ -20,6 +20,7 @@ PROXY_API_URL = (
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 STATE_FILE = "state.json"
+STALE_THRESHOLD = timedelta(days=7)
 
 KYIV_TZ = ZoneInfo("Europe/Kyiv")
 WEEKDAYS_EN = [
@@ -347,13 +348,33 @@ def check_emergency(state, data, now_kyiv):
         return False
 
 
+def clear_active_alerts(state):
+    """Видаляє всі активні таймери зворотного відліку (наприклад, коли графік визнано застарілим)."""
+    active_alerts = state.get("active_alerts", {})
+    if not active_alerts:
+        return False
+
+    changed = False
+    for key, info in list(active_alerts.items()):
+        msg_id = info.get("message_id")
+        resp = delete_telegram(TELEGRAM_CHAT_ID, msg_id)
+        if resp is not None and (resp.ok or resp.status_code == 400):
+            del active_alerts[key]
+            changed = True
+            print(f"Видалено неактуальне попередження: {key}")
+
+    if changed:
+        state["active_alerts"] = active_alerts
+    return changed
+
+
 def process_countdown_alerts(state, now_kyiv):
     """
     Керує життєвим циклом попереджень перед вимкненням/увімкненням:
     створює за ~15 хв -> оновлює на 'за ~10 хв' -> оновлює на 'за ~5 хв' -> видаляє.
     Також видаляє активне попередження, якщо графік щойно змінили й подію скасували.
     """
-    if state.get("region_emergency"):
+    if state.get("region_emergency") or state.get("stale_notified_for"):
         return False
 
     schedules = state.get("schedules", {})
@@ -484,7 +505,6 @@ def format_schedule_message(date_str, day_ua, new_hours, old_hours=None):
         slot_str = item[1]
         try:
             sh, sm = map(int, slot_str.split("-")[0].strip().split(":"))
-            # Якщо слоти починаються в один час, показуємо старий закреслений перед новим
             order = 0 if item[0] == "removed" else 1
             return (sh * 60 + sm, order)
         except Exception:
@@ -558,6 +578,49 @@ def publish_schedule_if_needed(schedules, date_str, day_ua, hours, now_kyiv):
     return True
 
 
+def handle_stale_schedule(state, raw_updated_str, updated_dt, now_kyiv):
+    """
+    Обробляє ситуацію, коли API не оновлювалося понад 7 днів:
+    надсилає одноразове повідомлення в канал, очищує застарілі розклади та таймери.
+    """
+    changed = False
+    stale_key = raw_updated_str or updated_dt.isoformat()
+
+    if state.get("stale_notified_for") != stale_key:
+        days_ago = int((now_kyiv - updated_dt).total_seconds() // 86400)
+        upd_str = updated_dt.strftime("%d.%m.%Y %H:%M")
+        msg = (
+            "⏸ <b>Оновлень графіка немає понад 7 днів</b>\n\n"
+            f"Останнє оновлення в базі УЗ було <code>{upd_str}</code> ({days_ago} дн. тому). "
+            "Дні тижня у відповіді API стосуються минулого тижня, тому цей графік вважається неактуальним.\n\n"
+            "🤖 Моніторинг працює у штатному режимі — щойно з'явиться новий графік, сповіщення надійдуть автоматично."
+        )
+        try:
+            send_telegram(
+                TELEGRAM_CHAT_ID,
+                msg,
+                silent=is_night_quiet_hours(now_kyiv),
+            )
+            state["stale_notified_for"] = stale_key
+            changed = True
+            print(f"Надіслано повідомлення про застарілий графік (updated_at={upd_str}).")
+        except Exception as e:
+            print(f"Не вдалося надіслати повідомлення про застарілий графік: {e}")
+
+    # Очищуємо збережені слоти й активні 15-хв таймери, щоб не надсилати хибні сповіщення
+    if state.get("schedules"):
+        state["schedules"] = {}
+        changed = True
+    if "date" in state or "hours" in state:
+        state.pop("date", None)
+        state.pop("hours", None)
+        changed = True
+    if clear_active_alerts(state):
+        changed = True
+
+    return changed
+
+
 def check_outages():
     state = load_state()
     state_changed = False
@@ -577,7 +640,7 @@ def check_outages():
             save_state(state)
         return
 
-    # 1. Перевірка екстрених відключень
+    # 1. Перевірка екстрених відключень (працює завжди, навіть якщо плановий графік старий)
     if check_emergency(state, data, now_kyiv):
         state_changed = True
 
@@ -599,6 +662,35 @@ def check_outages():
         return
 
     queue = queues[0]
+    raw_updated_str = queue.get("updated_at") or queue.get("created_at")
+    updated_dt = parse_iso_kyiv(raw_updated_str)
+
+    # 2. Перевірка на застарілий графік (> 7 днів з моменту останнього updated_at)
+    if updated_dt and (now_kyiv - updated_dt) >= STALE_THRESHOLD:
+        print(
+            f"Графік застарілий: останнє оновлення {raw_updated_str} "
+            f"(понад 7 днів тому). Нові слоти не публікуються."
+        )
+        if handle_stale_schedule(state, raw_updated_str, updated_dt, now_kyiv):
+            state_changed = True
+
+        if state.get("region_emergency"):
+            status_emoji, status_short = "🚨", "Екстрені відключення"
+        else:
+            status_emoji, status_short = "⏸", "Немає оновлень >7 дн."
+
+        if update_status_message(state, status_emoji, status_short):
+            state_changed = True
+
+        if state_changed:
+            save_state(state)
+        return
+
+    # Якщо з'явилося свіже оновлення після періоду >7 днів — скидаємо прапорець застарілості
+    if state.get("stale_notified_for"):
+        state.pop("stale_notified_for", None)
+        state_changed = True
+
     full_schedule = queue.get("schedule") or {}
 
     schedules = state.get("schedules", {})
@@ -608,7 +700,7 @@ def check_outages():
     schedule_updated_now = False
     send_error = False
 
-    # 2. Завжди перевіряємо поточний день (щоб між 20:00 і 00:00 не пропустити вечірні зміни)
+    # 3. Завжди перевіряємо поточний день (щоб між 20:00 і 00:00 не пропустити вечірні зміни)
     today_date_str = now_kyiv.strftime("%d.%m.%Y")
     today_en = WEEKDAYS_EN[now_kyiv.weekday()]
     today_ua = DAYS_UA[today_en]
@@ -624,7 +716,7 @@ def check_outages():
         print(f"Помилка відправки графіка на сьогодні: {e}")
         send_error = True
 
-    # 3. З 20:00 додатково перевіряємо графік на завтра
+    # 4. З 20:00 додатково перевіряємо графік на завтра
     if now_kyiv.hour >= 20:
         tomorrow_dt = now_kyiv + timedelta(days=1)
         tomorrow_date_str = tomorrow_dt.strftime("%d.%m.%Y")
@@ -632,7 +724,6 @@ def check_outages():
         tomorrow_ua = DAYS_UA[tomorrow_en]
         tomorrow_hours = full_schedule.get(tomorrow_en, [])
 
-        updated_dt = parse_iso_kyiv(queue.get("updated_at") or queue.get("created_at"))
         is_fresh_api = bool(
             updated_dt
             and updated_dt.date() == now_kyiv.date()
@@ -660,7 +751,7 @@ def check_outages():
                 f"updated_at ще старий ({queue.get('updated_at')})."
             )
 
-    # 4. Очищення старих дат у state.json (тримаємо лише вчора, сьогодні, завтра)
+    # 5. Очищення старих дат у state.json (тримаємо лише вчора, сьогодні, завтра)
     keep_dates = {
         (now_kyiv.date() + timedelta(days=offset)).strftime("%d.%m.%Y")
         for offset in (-1, 0, 1)
@@ -670,11 +761,11 @@ def check_outages():
         state["schedules"] = cleaned_schedules
         state_changed = True
 
-    # 5. Зворотний відлік 15 -> 10 -> 5 хв -> видалення
+    # 6. Зворотний відлік 15 -> 10 -> 5 хв -> видалення
     if process_countdown_alerts(state, now_kyiv):
         state_changed = True
 
-    # 6. Живий статус у закріпленому повідомленні
+    # 7. Живий статус у закріпленому повідомленні
     if send_error:
         status_emoji, status_short = "🟡", "Помилка підключення"
     elif state.get("region_emergency"):
