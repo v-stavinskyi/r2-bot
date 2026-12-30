@@ -1,14 +1,7 @@
 {
-  "date": "18.12.2026",
   "number": "3.2",
-  "hours": [
-    "14:00-17:30"
-  ],
   "status_message_id": 15,
-  "schedules": {
-    "29.12.2026": [],
-    "30.12.2026": []
-  },
+  "schedules": {},
   "sent_alerts": [
     "off_2026-12-18_14:00",
     "off_2026-12-18_16:00",
@@ -34,6 +27,7 @@
     "off_2026-12-28_15:30",
     "on_2026-12-28_19:00"
   ],
-  "last_good_proxy": "socks5://176.122.106.90:1080",
-  "active_alerts": {}
+  "last_good_proxy": "socks5://194.176.97.161:1080",
+  "active_alerts": {},
+  "stale_notified_for": "2026-12-21T22:47:08.000000Z"
 }
